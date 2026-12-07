@@ -1,3 +1,11 @@
+"""
+Train a text classifier that maps a user's problem description to a service
+(electricity / plumbing / AC), or to "other" when it is not a service request.
+
+Input : one or more CSV files with the columns  description, service, group
+Output: service_model.joblib  (a scikit-learn pipeline used by the Flask API)
+"""
+
 import os
 import random
 
@@ -13,28 +21,34 @@ from sklearn.pipeline import make_pipeline
 # ===========================================================================
 # SETTINGS
 # ===========================================================================
+DATASET_FILES = ["services_ar.csv", "services_en.csv", "service_egy.csv"]
+MODEL_FILE = "service_model.joblib"
+
 OTHER_LABEL = "other"   # label for "not a service request"
-TEST_SIZE = 0.2         # 20% of the data is kept for testing
-SEED = 42               # same seed = same results every run
+TEST_SIZE = 0.2         # share of groups kept aside for testing
+SEED = 42               # same seed = same split and same junk every run
 
 random.seed(SEED)
+folder = os.path.dirname(os.path.abspath(__file__))
 
 
 # ===========================================================================
-# 1. LOAD THE DATASET
-# Columns:
+# 1. LOAD THE DATASETS
+# Columns in every file:
 #   description - the problem text written by the user
-#   service     - the label (plumbing, electricity, AC)
+#   service     - the label
 #   group       - an ID linking rows that are variations of the same problem
 # ===========================================================================
-folder = os.path.dirname(os.path.abspath(__file__))
-data = pd.read_csv(
-    os.path.join(folder, "usta_service_dataset.csv"),
-    encoding="utf-8-sig",
-)
+parts = []
+for name in DATASET_FILES:
+    part = pd.read_csv(os.path.join(folder, name), encoding="utf-8-sig")
+    # Prefix the group ID with the file name. Different files reuse the same
+    # numbers, and unrelated rows must never share a group in the split below.
+    part["group"] = name + "_" + part["group"].astype(str)
+    parts.append(part)
 
-# Make every group ID a string, so real and synthetic IDs can be mixed safely
-data["group"] = data["group"].astype(str)
+# Identical sentences in two files would leak between train and test
+data = pd.concat(parts, ignore_index=True).drop_duplicates(subset="description")
 
 print("Real rows:", len(data))
 print(data["service"].value_counts(), "\n")
@@ -42,78 +56,76 @@ print(data["service"].value_counts(), "\n")
 
 # ===========================================================================
 # 2. ADD AN "OTHER" CLASS
-# A logistic regression can only choose between classes it has seen.
-# Without "other", every input (even keyboard mashing) is forced into a service.
+# Logistic regression can only choose among classes it has seen. Without
+# "other", every input, even keyboard mashing, is forced into a service.
 # These examples teach the model that "none of these" is a valid answer.
 # ===========================================================================
 
-# --- Ingredients for fake nonsense ---
-letters = "ابتثجحخدذرزسشصضطظعغفقكلمنهوي"
-keyboard_rows = ["ضصثقفغعهخحجد", "شسيبلاتنمكط", "ئءؤرلاىةوزظ"]  # the 3 Arabic keyboard rows
-latin = "abcdefghijklmnopqrstuvwxyz0123456789"
-
-# --- Real sentences that are not service requests (add your own!) ---
+# --- Real sentences that are not service requests (add more of your own) ---
 small_talk = [
-    "ازيك عامل ايه",
-    "صباح الخير",
-    "شكرا ليك",
-    "مرحبا",
-    "انت مين",
-    "عايز اكل بيتزا",
-    "الجو حر اوي",
-    "مين كسب المباراة",
-    "السلام عليكم",
+    # Egyptian / standard Arabic
+    "ازيك عامل ايه", "صباح الخير", "شكرا ليك", "مرحبا", "انت مين",
+    "عايز اكل بيتزا", "الجو حر اوي", "مين كسب المباراة", "السلام عليكم",
+    # English (needed because English service data is now in the training set)
+    "hello how are you", "good morning", "thank you so much", "who are you",
+    "what is the weather today", "i want to order pizza", "who won the match",
 ]
 
+# --- Ingredients for fake nonsense (keyboard mashing) ---
+ARABIC_LETTERS = "ابتثجحخدذرزسشصضطظعغفقكلمنهوي"
+ARABIC_KEYBOARD_ROWS = ["ضصثقفغعهخحجد", "شسيبلاتنمكط", "ئءؤرلاىةوزظ"]
+LATIN_AND_DIGITS = "abcdefghijklmnopqrstuvwxyz0123456789"
 
-def junk():
-    """Make one fake nonsense text (1 to 3 chunks of 4 to 12 characters)."""
-    # Pick a source: a keyboard row, all letters, ONE repeated letter, or latin/digits
-    pool = random.choice(keyboard_rows + [letters, random.choice(letters), latin])
 
-    chunks = []
-    for _ in range(random.randint(1, 3)):
-        length = random.randint(4, 12)
-        chunks.append("".join(random.choices(pool, k=length)))
-
+def make_junk():
+    """Return one fake nonsense text: 1-3 chunks of 4-12 random characters."""
+    # Source of characters: a keyboard row, all letters, one repeated letter,
+    # or latin/digits. This mimics the different ways people mash a keyboard.
+    pool = random.choice(
+        ARABIC_KEYBOARD_ROWS
+        + [ARABIC_LETTERS, random.choice(ARABIC_LETTERS), LATIN_AND_DIGITS]
+    )
+    chunks = [
+        "".join(random.choices(pool, k=random.randint(4, 12)))
+        for _ in range(random.randint(1, 3))
+    ]
     return " ".join(chunks)
 
 
-# Make "other" about the size of one real class, so it doesn't dominate
-n_other = len(data) // data["service"].nunique()
-texts = small_talk + [junk() for _ in range(n_other)]
+# Make "other" about the size of one real service so it does not dominate
+n_junk = len(data) // data["service"].nunique()
+other_texts = small_talk + [make_junk() for _ in range(n_junk)]
 
 other = pd.DataFrame({
-    "description": texts,
+    "description": other_texts,
     "service": OTHER_LABEL,
-    "group": [f"other_{i}" for i in range(len(texts))],  # each row is its own group
+    "group": [f"other_{i}" for i in range(len(other_texts))],  # one group per row
 })
 
 data = pd.concat([data, other], ignore_index=True)
-
 print("Rows after adding 'other':", len(data), "\n")
 
 
 # ===========================================================================
 # 3. SPLIT INTO TRAIN AND TEST
-# Splitting by group keeps all variations of the same problem on one side.
-# Otherwise the model would see the same problem in training and in the test,
-# and the accuracy would look better than it really is.
+# Split by group so all variations of one problem land on the same side.
+# Otherwise the model sees near-copies of test rows during training and the
+# accuracy looks better than it really is.
 # ===========================================================================
 splitter = GroupShuffleSplit(n_splits=1, test_size=TEST_SIZE, random_state=SEED)
-train_rows, test_rows = next(splitter.split(data, groups=data["group"]))
+train_idx, test_idx = next(splitter.split(data, groups=data["group"]))
 
-train = data.iloc[train_rows]
-test = data.iloc[test_rows]
+train = data.iloc[train_idx]
+test = data.iloc[test_idx]
 
 
 # ===========================================================================
 # 4. BUILD THE MODEL
-# Step A - TF-IDF: turns text into numbers by counting letter groups (2 to 5
-#          letters inside each word). This tolerates typos and dialect.
-#          strip_accents="unicode" removes diacritics and merges أ/إ/آ into ا
-# Step B - Logistic Regression: learns which numbers mean which service.
-#          It also gives probabilities, which the API uses as a confidence score.
+# A) TF-IDF on character n-grams (2-5 letters inside words): tolerant to
+#    typos and dialect. strip_accents="unicode" removes diacritics and merges
+#    the alef forms (أ / إ / آ) into ا.
+# B) Logistic regression: learns which n-grams point to which service, and
+#    gives probabilities that the API uses as a confidence score.
 # ===========================================================================
 model = make_pipeline(
     TfidfVectorizer(analyzer="char_wb", ngram_range=(2, 5), strip_accents="unicode"),
@@ -123,10 +135,9 @@ model = make_pipeline(
 
 # ===========================================================================
 # 5. TRAIN AND EVALUATE
-# Train on the training split only, then test on rows the model never saw.
+# Fit on the training split only, then score on groups the model never saw.
 # ===========================================================================
 model.fit(train["description"], train["service"])
-
 predictions = model.predict(test["description"])
 
 print("Accuracy:", round(accuracy_score(test["service"], predictions), 3))
@@ -135,31 +146,30 @@ print(classification_report(test["service"], predictions))
 
 # ===========================================================================
 # 6. RETRAIN ON ALL DATA AND SAVE
-# The test split was only for measuring quality.
-# The final model learns from every row, then is saved for the Flask API.
+# The split was only for measuring quality. The final model learns from every
+# row, then is saved for the Flask API.
 # ===========================================================================
 model.fit(data["description"], data["service"])
-
-joblib.dump(model, os.path.join(folder, "service_model.joblib"))
-
-print("Model saved!\n")
+joblib.dump(model, os.path.join(folder, MODEL_FILE))
+print("Model saved:", MODEL_FILE, "\n")
 
 
 # ===========================================================================
-# 7. QUICK CHECK
-# The first two are real requests and should get a service.
-# The last three are nonsense and should come out as "other" or low confidence.
+# 7. QUICK SANITY CHECK
+# Real requests should get a service; small talk and mashing should get
+# "other" or a low confidence.
 # ===========================================================================
 examples = [
-    "الكهربا بتفصل لما أشغل الفرن",     # real: electricity
-    "الحوض بيسرب والمية على الأرض",     # real: plumbing
-    "ازيك عامل ايه",                     # small talk
-    "لسلسيبسيبللبس",                     # keyboard mashing
-    "asdfghjkl",                         # latin mashing
+    "الكهربا بتفصل لما أشغل الفرن",   # real: electricity
+    "الحوض بيسرب والمية على الأرض",
+     "الصنبور يسرب المياه",
+    "the panal is not gitting power ",   # real: plumbing
+    "ازيك عامل ايه",                   # small talk
+    "لسلسيبسيبللبس",                   # Arabic keyboard mashing
+    "asdfghjkl",                       # Latin keyboard mashing
 ]
 
 for text in examples:
     probs = model.predict_proba([text])[0]
     best = probs.argmax()
-
-    print(text, "-->", model.classes_[best], round(probs[best], 2))
+    print(f"{text} --> {model.classes_[best]} ({probs[best]:.2f})")
